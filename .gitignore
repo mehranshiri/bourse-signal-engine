@@ -1,0 +1,18 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+
+# Generated data, reports, and local scratch state
+data/
+reports/
+logs/
+.tmp/
+.vscode/
+
+# Personal portfolio and account data
+Portfolio-export.xlsx
+config/settings.json
+index.html

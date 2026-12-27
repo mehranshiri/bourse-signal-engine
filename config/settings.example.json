@@ -1,0 +1,108 @@
+{
+  "capital": {
+    "portfolio_file": "Portfolio-export.xlsx",
+    "cash_toman": 0,
+    "repay_toman": 0,
+    "rial_per_toman": 10,
+    "deadline_jalali": "1405/11/28",
+    "deployment_tranches": [0.5, 0.5],
+    "deployment_interval_sessions": 5
+  },
+  "goal": {
+    "target_return": 0.15
+  },
+  "risk": {
+    "small_position_pct": 0.02,
+    "stop_loss_pct": 0.09,
+    "atr_period": 14,
+    "atr_multiplier": 2.0,
+    "trailing_high_days": 60,
+    "drawdown_halt_new_buys": 0.10,
+    "drawdown_reduce_risk": 0.12,
+    "drawdown_hard_stop": 0.15,
+    "reduce_risk_target_exposure": 0.70,
+    "min_cash_pct": 0.10,
+    "regime_fast_ma": 50,
+    "regime_slow_ma": 200,
+    "regime_equity_cap_below_fast": 0.70,
+    "regime_equity_cap_below_slow": 0.50
+  },
+  "target": {
+    "max_positions": 10,
+    "max_position_pct": 0.20,
+    "max_sector_pct": 0.35,
+    "hold_buffer_rank": 0,
+    "min_trade_weight_diff": 0.0
+  },
+  "gate": {
+    "min_hit_rate": 0.40,
+    "min_median_3m_return": 0.0,
+    "hard_drawdown_gate": 0.15,
+    "cash_benchmark_annual_return": 0.20
+  },
+  "deadline": {
+    "liquidation_start_days_before": 7,
+    "liquidation_finish_sessions_before": 3
+  },
+  "costs": {
+    "fee_buy": 0.005,
+    "fee_sell": 0.005,
+    "sale_tax": 0.005,
+    "slippage": 0.0025
+  },
+  "universe": {
+    "exclude_bottom_mcap_pct": 0.20,
+    "min_adv_toman": 500000000,
+    "min_history_days": 260,
+    "max_universe_symbols": 220,
+    "include_etfs": true,
+    "etf_max_per_category": 3
+  },
+  "model": {
+    "momentum_lookbacks": [63, 126, 252],
+    "trend_short_ma": 50,
+    "trend_long_ma": 200,
+    "vol_lookback": 60,
+    "liquidity_lookback": 20,
+    "factor_weight_candidates": [
+      {"momentum": 0.30, "trend": 0.25, "vol_mom": 0.20, "liquidity": 0.10, "low_vol": 0.15},
+      {"momentum": 0.25, "trend": 0.30, "vol_mom": 0.15, "liquidity": 0.15, "low_vol": 0.15},
+      {"momentum": 0.35, "trend": 0.20, "vol_mom": 0.15, "liquidity": 0.15, "low_vol": 0.15},
+      {"momentum": 0.20, "trend": 0.25, "vol_mom": 0.25, "liquidity": 0.10, "low_vol": 0.20},
+      {"momentum": 0.20, "trend": 0.20, "vol_mom": 0.20, "liquidity": 0.20, "low_vol": 0.20}
+    ]
+  },
+  "backtest": {
+    "start_date": "2021-12-20",
+    "end_date": "2026-12-20",
+    "train_months": 24,
+    "test_months": 6,
+    "rebalance_decision_weekday": 2,
+    "rebalance_every_n_weeks": 2,
+    "trailing_stops": true,
+    "benchmark_symbol": "TEDPIX",
+    "equal_weight_benchmark_symbol": "TEDPIX_EW"
+  },
+  "data": {
+    "provider": "tsetmc"
+  },
+  "tsetmc": {
+    "base_url": "https://cdn.tsetmc.com/api",
+    "timeout_seconds": 45,
+    "min_interval_seconds": 0.35,
+    "max_retries": 4,
+    "cache_dir": "data/cache/tsetmc",
+    "user_agent": "",
+    "proxy_url": "",
+    "enrich_missing_info": true,
+    "enrich_max_instruments": 200,
+    "enrich_min_trade_value_rial": 5000000000
+  },
+  "brsapi": {
+    "base_url": "https://api.brsapi.ir/Tsetmc",
+    "timeout_seconds": 45,
+    "min_interval_seconds": 0.35,
+    "max_retries": 4,
+    "cache_dir": "data/cache"
+  }
+}

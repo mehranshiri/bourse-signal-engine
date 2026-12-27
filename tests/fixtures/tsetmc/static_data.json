@@ -1,0 +1,8 @@
+{
+  "staticData": [
+    {"id": 53, "code": 27, "type": "IndustrialGroup", "name": "فلزات اساسي"},
+    {"id": 80, "code": 57, "type": "IndustrialGroup", "name": "بانكها و موسسات اعتباري"},
+    {"id": 90, "code": 68, "type": "IndustrialGroup", "name": "صندوق سرمايه گذاري قابل معامله"},
+    {"id": 1, "code": 1, "type": "PaperType", "name": "سهام"}
+  ]
+}
