@@ -21,6 +21,8 @@ from .data_store import (
 )
 from .factors import compute_raw_factors
 from .ledger import (
+    CASH_FLOW_KINDS,
+    TRADE_SIDES,
     backfill_from_reports,
     backup_ledger,
     capture_snapshot,
@@ -30,7 +32,7 @@ from .ledger import (
     record_cash_flow,
     record_trade,
 )
-from .portfolio import load_portfolio, save_portfolio_snapshot
+from .portfolio import PortfolioSnapshot, load_portfolio, save_portfolio_snapshot
 from .provider import MarketDataError, MarketDataProvider, create_provider
 from .report import _json_default, save_reports
 from .signals import generate_signals
@@ -63,6 +65,17 @@ def _load_json(path: Path) -> Any | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _save_ledger_snapshot(
+    config: Settings,
+    portfolio: PortfolioSnapshot,
+    snapshot_date: dt.date,
+) -> None:
+    warnings = capture_snapshot(config, portfolio, snapshot_date)
+    print(f"Ledger snapshot: {snapshot_date.isoformat()}")
+    for warning in warnings:
+        print(f"WARNING: {warning}")
+
+
 def cmd_doctor(config: Settings, args: argparse.Namespace) -> int:
     print("Trade system doctor")
     print(f"Project root: {config.root_path}")
@@ -89,15 +102,7 @@ def cmd_portfolio(config: Settings, args: argparse.Namespace) -> int:
         )
     print(f"Saved normalized snapshot: {out}")
     snapshot_date = dt.date.fromisoformat(args.as_of) if getattr(args, "as_of", None) else dt.date.today()
-    warnings = capture_snapshot(
-        config,
-        snapshot,
-        snapshot_date,
-        source_path=config.resolve_path(config.capital.portfolio_file),
-    )
-    print(f"Ledger snapshot: {snapshot_date.isoformat()}")
-    for warning in warnings:
-        print(f"WARNING: {warning}")
+    _save_ledger_snapshot(config, snapshot, snapshot_date)
     return 0
 
 
@@ -123,18 +128,23 @@ def _prompt_float(label: str, default: float | None = None) -> float:
             print(f"Invalid number: {raw}")
 
 
-def cmd_ledger_record(config: Settings, args: argparse.Namespace) -> int:
+def _resolve_date(value: str | None, label: str) -> dt.date:
     today = dt.date.today()
-    date_value = args.date if args.date is not None else _prompt_text("Trade date (YYYY-MM-DD)", today.isoformat())
-    if not date_value:
-        date_value = today.isoformat()
-    trade_date = dt.date.fromisoformat(date_value)
+    if value is None:
+        value = _prompt_text(label, today.isoformat())
+    if not value:
+        value = today.isoformat()
+    return dt.date.fromisoformat(value)
+
+
+def cmd_ledger_record(config: Settings, args: argparse.Namespace) -> int:
+    trade_date = _resolve_date(args.date, "Trade date (YYYY-MM-DD)")
     symbol = args.symbol if args.symbol is not None else _prompt_text("Symbol")
     if not symbol:
         raise ValueError("Symbol is required")
     side_value = args.side if args.side is not None else _prompt_text("Side (BUY/SELL)")
     side_value = str(side_value).strip().upper()
-    if side_value not in {"BUY", "SELL"}:
+    if side_value not in TRADE_SIDES:
         raise ValueError(f"Invalid side: {side_value}")
     context = find_order_context(config, trade_date, symbol, side_value)
     quantity = args.quantity if args.quantity is not None else _prompt_float("Quantity")
@@ -173,14 +183,10 @@ def cmd_ledger_record(config: Settings, args: argparse.Namespace) -> int:
 
 
 def cmd_ledger_cash(config: Settings, args: argparse.Namespace) -> int:
-    today = dt.date.today()
-    date_value = args.date if args.date is not None else _prompt_text("Date (YYYY-MM-DD)", today.isoformat())
-    if not date_value:
-        date_value = today.isoformat()
-    flow_date = dt.date.fromisoformat(date_value)
+    flow_date = _resolve_date(args.date, "Date (YYYY-MM-DD)")
     kind_value = args.kind if args.kind is not None else _prompt_text("Kind (deposit/withdraw/repay)")
     kind = str(kind_value).strip().lower()
-    if kind not in {"deposit", "withdraw", "repay"}:
+    if kind not in CASH_FLOW_KINDS:
         raise ValueError(f"Invalid cash flow kind: {kind}")
     amount = args.amount if args.amount is not None else _prompt_float("Amount (Toman)")
     note = args.note if args.note is not None else _prompt_text("Note", "")
@@ -430,16 +436,7 @@ def cmd_run(config: Settings, args: argparse.Namespace) -> int:
     if rc != 0:
         return rc
     snapshot_date = dt.date.fromisoformat(args.as_of) if getattr(args, "as_of", None) else dt.date.today()
-    snapshot = load_portfolio(config)
-    warnings = capture_snapshot(
-        config,
-        snapshot,
-        snapshot_date,
-        source_path=config.resolve_path(config.capital.portfolio_file),
-    )
-    print(f"Ledger snapshot: {snapshot_date.isoformat()}")
-    for warning in warnings:
-        print(f"WARNING: {warning}")
+    _save_ledger_snapshot(config, load_portfolio(config), snapshot_date)
     return 0
 
 

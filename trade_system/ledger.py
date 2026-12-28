@@ -1,7 +1,9 @@
 """SQLite ledger: executed trades, dated Holdings snapshots, cash flows and history.
 
-The ledger records made decisions only. It never stores proposed Orders or fetched market
-data. Money is stored as integer Rial and rendered in Toman by the CLI.
+The ledger stores made decisions only; it has no proposal table. A recorded trade may carry
+the matched Order context from that date's signals report. It never stores fetched market
+data beyond the benchmark levels copied onto snapshots. Money is stored as integer Rial and
+rendered in Toman by the CLI.
 """
 
 from __future__ import annotations
@@ -9,11 +11,12 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import sqlite3
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 import pandas as pd
 
@@ -24,6 +27,24 @@ from .utils import ensure_dir, format_pct, format_toman, normalize_symbol
 LEDGER_PATH = "data/ledger.db"
 BACKUP_DIR = "data/backups"
 BACKUP_KEEP = 30
+TRADE_SIDES = ("BUY", "SELL")
+CASH_FLOW_KINDS = ("deposit", "withdraw", "repay")
+
+
+class _HoldingRow(NamedTuple):
+    snapshot_date: str
+    symbol: str
+    name: str | None
+    quantity: float | None
+    bonus_shares: float | None
+    rights: float | None
+    avg_buy_price_rial: int | None
+    last_price_rial: int | None
+    closing_price_rial: int | None
+    value_rial: int | None
+    pnl_rial: int | None
+    pnl_pct: float | None
+    weight: float | None
 
 _SCHEMA_V1 = """
 CREATE TABLE trades (
@@ -93,7 +114,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _SCHEMA_V1),)
 
 
 def _now_iso() -> str:
-    return dt.datetime.now().isoformat(timespec="seconds")
+    return dt.datetime.now().isoformat(timespec="microseconds")
 
 
 def _parse_date(value: dt.date | str) -> dt.date:
@@ -158,7 +179,7 @@ def record_trade(
     trade_day = _parse_date(trade_date)
     normalized_symbol = normalize_symbol(symbol)
     normalized_side = str(side).strip().upper()
-    if normalized_side not in {"BUY", "SELL"}:
+    if normalized_side not in TRADE_SIDES:
         raise ValueError(f"Invalid side: {side}")
     qty = float(quantity)
     price_value = float(price_toman)
@@ -227,7 +248,7 @@ def record_cash_flow(
 ) -> dict[str, Any]:
     flow_day = _parse_date(date)
     normalized_kind = str(kind).strip().lower()
-    if normalized_kind not in {"deposit", "withdraw", "repay"}:
+    if normalized_kind not in CASH_FLOW_KINDS:
         raise ValueError(f"Invalid cash flow kind: {kind}")
     amount_value = float(amount_toman)
     if amount_value <= 0:
@@ -312,6 +333,22 @@ def _sha256_file(path: Path | None) -> str | None:
     return digest.hexdigest()
 
 
+def _benchmark_series(config: Settings, symbol: str) -> list[tuple[dt.date, float]]:
+    path = config.resolve_path("data/panels/benchmark.csv")
+    if not path.exists():
+        return []
+    try:
+        df = pd.read_csv(path, index_col="date", parse_dates=["date"], encoding="utf-8-sig")
+    except Exception:  # noqa: BLE001
+        return []
+    if symbol not in df.columns:
+        return []
+    series = pd.to_numeric(df[symbol], errors="coerce").dropna()
+    pairs = [(pd.Timestamp(index).date(), float(value)) for index, value in series.items()]
+    pairs.sort(key=lambda pair: pair[0])
+    return pairs
+
+
 def _benchmark_levels(config: Settings, snapshot_date: dt.date) -> dict[str, Any]:
     levels: dict[str, Any] = {
         "tedpix": None,
@@ -319,28 +356,13 @@ def _benchmark_levels(config: Settings, snapshot_date: dt.date) -> dict[str, Any
         "tedpix_ew": None,
         "tedpix_ew_date": None,
     }
-    path = config.resolve_path("data/panels/benchmark.csv")
-    if not path.exists():
-        return levels
-    try:
-        df = pd.read_csv(path, index_col="date", parse_dates=["date"], encoding="utf-8-sig")
-    except Exception:  # noqa: BLE001
-        return levels
     for key, symbol in (
         ("tedpix", config.backtest.benchmark_symbol),
         ("tedpix_ew", config.backtest.equal_weight_benchmark_symbol),
     ):
-        if symbol not in df.columns:
-            continue
-        series = pd.to_numeric(df[symbol], errors="coerce").dropna()
-        pairs = [
-            (pd.Timestamp(index).date(), float(value))
-            for index, value in series.items()
-            if pd.Timestamp(index).date() <= snapshot_date
-        ]
+        pairs = [pair for pair in _benchmark_series(config, symbol) if pair[0] <= snapshot_date]
         if not pairs:
             continue
-        pairs.sort(key=lambda pair: pair[0])
         actual_date, level = pairs[-1]
         levels[key] = level
         levels[f"{key}_date"] = actual_date.isoformat()
@@ -352,7 +374,7 @@ def _reconcile_snapshot(
     config: Settings,
     snapshot_day: dt.date,
     cash_rial: int | None,
-    holding_rows: list[tuple[Any, ...]],
+    holding_rows: list[_HoldingRow],
 ) -> list[str]:
     day_iso = snapshot_day.isoformat()
     previous = conn.execute(
@@ -366,11 +388,15 @@ def _reconcile_snapshot(
         row["symbol"]: float(row["quantity"] or 0.0)
         for row in conn.execute("SELECT symbol, quantity FROM holdings WHERE snapshot_date = ?", (prev_date,))
     }
-    new_holdings = {str(row[1]): float(row[3] or 0.0) for row in holding_rows}
+    new_holdings = {row.symbol: float(row.quantity or 0.0) for row in holding_rows}
     net_trades: dict[str, float] = defaultdict(float)
     for row in conn.execute(
-        "SELECT symbol, side, quantity FROM trades WHERE trade_date > ? AND trade_date <= ?",
-        (prev_date, day_iso),
+        """
+        SELECT symbol, side, quantity FROM trades
+        WHERE trade_date <= ?
+          AND (trade_date > ? OR (trade_date = ? AND recorded_at > ?))
+        """,
+        (day_iso, prev_date, prev_date, previous["captured_at"]),
     ):
         qty = float(row["quantity"])
         net_trades[row["symbol"]] += qty if row["side"] == "BUY" else -qty
@@ -400,30 +426,77 @@ def _reconcile_snapshot(
     return warnings
 
 
+def _insert_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    day_iso: str,
+    source_file: str | None,
+    source_hash: str | None,
+    backfilled: bool,
+    cash_rial: int | None,
+    stocks_rial: int | None,
+    total_rial: int | None,
+    benchmark: dict[str, Any],
+    holding_rows: list[_HoldingRow],
+) -> None:
+    conn.execute("DELETE FROM snapshots WHERE date = ?", (day_iso,))
+    conn.execute(
+        """
+        INSERT INTO snapshots (
+            date, captured_at, source_file, source_hash, backfilled,
+            cash_rial, stocks_value_rial, total_rial,
+            tedpix, tedpix_ew, tedpix_date, tedpix_ew_date
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            day_iso,
+            _now_iso(),
+            source_file,
+            source_hash,
+            1 if backfilled else 0,
+            cash_rial,
+            stocks_rial,
+            total_rial,
+            benchmark["tedpix"],
+            benchmark["tedpix_ew"],
+            benchmark["tedpix_date"],
+            benchmark["tedpix_ew_date"],
+        ),
+    )
+    conn.executemany(
+        """
+        INSERT INTO holdings (
+            snapshot_date, symbol, name, quantity, bonus_shares, rights,
+            avg_buy_price_rial, last_price_rial, closing_price_rial,
+            value_rial, pnl_rial, pnl_pct, weight
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        holding_rows,
+    )
+    conn.commit()
+
+
 def capture_snapshot(
     config: Settings,
     portfolio: PortfolioSnapshot,
     snapshot_date: dt.date | str,
-    source_path: Path | None = None,
-    backfilled: bool = False,
 ) -> list[str]:
     snapshot_day = _parse_date(snapshot_date)
     day_iso = snapshot_day.isoformat()
-    if source_path is None:
-        source_path = config.resolve_path(config.capital.portfolio_file)
-    source_file = source_path.name if source_path is not None else portfolio.source_file
+    source_path = config.resolve_path(config.capital.portfolio_file)
+    source_file = source_path.name
     source_hash = _sha256_file(source_path)
     benchmark = _benchmark_levels(config, snapshot_day)
     cash_rial = _to_rial(config, portfolio.cash_toman)
     stocks_rial = _to_rial(config, portfolio.stocks_value_toman)
     total_rial = cash_rial + stocks_rial if cash_rial is not None and stocks_rial is not None else None
     total_toman = portfolio.total_value_toman
-    holding_rows: list[tuple[Any, ...]] = []
+    holding_rows: list[_HoldingRow] = []
     for holding in portfolio.holdings:
         symbol = normalize_symbol(holding.symbol)
         weight = (holding.value_toman / total_toman) if total_toman else 0.0
         holding_rows.append(
-            (
+            _HoldingRow(
                 day_iso,
                 symbol,
                 holding.name,
@@ -439,45 +512,20 @@ def capture_snapshot(
                 weight,
             )
         )
-    warnings: list[str] = []
     with _connect(config) as conn:
-        if not backfilled:
-            warnings = _reconcile_snapshot(conn, config, snapshot_day, cash_rial, holding_rows)
-        conn.execute("DELETE FROM snapshots WHERE date = ?", (day_iso,))
-        conn.execute(
-            """
-            INSERT INTO snapshots (
-                date, captured_at, source_file, source_hash, backfilled,
-                cash_rial, stocks_value_rial, total_rial,
-                tedpix, tedpix_ew, tedpix_date, tedpix_ew_date
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                day_iso,
-                _now_iso(),
-                source_file,
-                source_hash,
-                1 if backfilled else 0,
-                cash_rial,
-                stocks_rial,
-                total_rial,
-                benchmark["tedpix"],
-                benchmark["tedpix_ew"],
-                benchmark["tedpix_date"],
-                benchmark["tedpix_ew_date"],
-            ),
+        warnings = _reconcile_snapshot(conn, config, snapshot_day, cash_rial, holding_rows)
+        _insert_snapshot(
+            conn,
+            day_iso=day_iso,
+            source_file=source_file,
+            source_hash=source_hash,
+            backfilled=False,
+            cash_rial=cash_rial,
+            stocks_rial=stocks_rial,
+            total_rial=total_rial,
+            benchmark=benchmark,
+            holding_rows=holding_rows,
         )
-        conn.executemany(
-            """
-            INSERT INTO holdings (
-                snapshot_date, symbol, name, quantity, bonus_shares, rights,
-                avg_buy_price_rial, last_price_rial, closing_price_rial,
-                value_rial, pnl_rial, pnl_pct, weight
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            holding_rows,
-        )
-        conn.commit()
     return warnings
 
 
@@ -570,11 +618,13 @@ def _compute_trade_outcomes(
     holding_rows: list[sqlite3.Row],
     snapshot_rows: list[sqlite3.Row],
 ) -> list[dict[str, Any]]:
-    benchmark_points = [
-        (_parse_date(row["date"]), float(row["tedpix"]))
-        for row in snapshot_rows
-        if row["tedpix"] is not None
-    ]
+    benchmark_points = _benchmark_series(config, config.backtest.benchmark_symbol)
+    if not benchmark_points:
+        benchmark_points = [
+            (_parse_date(row["date"]), float(row["tedpix"]))
+            for row in snapshot_rows
+            if row["tedpix"] is not None
+        ]
     latest_prices: dict[str, tuple[dt.date, int]] = {}
     for row in holding_rows:
         price_rial = row["last_price_rial"] if row["last_price_rial"] is not None else row["closing_price_rial"]
@@ -589,12 +639,13 @@ def _compute_trade_outcomes(
         side = row["side"]
         quantity = float(row["quantity"])
         trade_date = _parse_date(row["trade_date"])
-        state = inventory.setdefault(symbol, {"qty": 0.0, "cost": 0.0, "weighted_ordinal": 0.0})
+        # avg_entry_ordinal is the quantity-weighted average entry date as a date ordinal.
+        state = inventory.setdefault(symbol, {"qty": 0.0, "cost": 0.0, "avg_entry_ordinal": 0.0})
         if side == "BUY":
             new_qty = state["qty"] + quantity
             if new_qty > 0:
-                state["weighted_ordinal"] = (
-                    state["weighted_ordinal"] * state["qty"] + trade_date.toordinal() * quantity
+                state["avg_entry_ordinal"] = (
+                    state["avg_entry_ordinal"] * state["qty"] + trade_date.toordinal() * quantity
                 ) / new_qty
             state["qty"] = new_qty
             state["cost"] += int(row["gross_rial"]) + int(row["fees_rial"])
@@ -625,7 +676,7 @@ def _compute_trade_outcomes(
         proceeds_total_rial = int(row["gross_rial"]) - int(row["fees_rial"])
         proceeds_rial = proceeds_total_rial * (matched / quantity) if quantity else 0.0
         pnl_rial = proceeds_rial - matched_cost_rial
-        entry_ordinal = state["weighted_ordinal"]
+        entry_ordinal = state["avg_entry_ordinal"]
         entry_date = dt.date.fromordinal(int(round(entry_ordinal)))
         holding_days = max(0, int(round(trade_date.toordinal() - entry_ordinal)))
         benchmark = _benchmark_return(benchmark_points, entry_date, trade_date)
@@ -649,13 +700,13 @@ def _compute_trade_outcomes(
         if state["qty"] <= 1e-9:
             state["qty"] = 0.0
             state["cost"] = 0.0
-            state["weighted_ordinal"] = 0.0
+            state["avg_entry_ordinal"] = 0.0
 
     for symbol in sorted(inventory):
         state = inventory[symbol]
         if state["qty"] <= 1e-9:
             continue
-        entry_ordinal = state["weighted_ordinal"]
+        entry_ordinal = state["avg_entry_ordinal"]
         entry_date = dt.date.fromordinal(int(round(entry_ordinal)))
         avg_cost_rial = state["cost"] / state["qty"]
         price_info = latest_prices.get(symbol)
@@ -746,7 +797,7 @@ def backfill_from_reports(config: Settings) -> dict[str, list[str]]:
                 continue
             df = pd.read_csv(path, encoding="utf-8-sig")
             benchmark = _benchmark_levels(config, day)
-            holding_rows: list[tuple[Any, ...]] = []
+            holding_rows: list[_HoldingRow] = []
             for record in df.to_dict(orient="records"):
                 symbol_value = _cell_value(record, "symbol")
                 symbol = normalize_symbol(symbol_value or "")
@@ -754,7 +805,7 @@ def backfill_from_reports(config: Settings) -> dict[str, list[str]]:
                     continue
                 name_value = _cell_value(record, "name")
                 holding_rows.append(
-                    (
+                    _HoldingRow(
                         day_iso,
                         symbol,
                         str(name_value) if name_value is not None else symbol,
@@ -770,36 +821,19 @@ def backfill_from_reports(config: Settings) -> dict[str, list[str]]:
                         _cell_float(record, "weight"),
                     )
                 )
-            conn.execute(
-                """
-                INSERT INTO snapshots (
-                    date, captured_at, source_file, source_hash, backfilled,
-                    cash_rial, stocks_value_rial, total_rial,
-                    tedpix, tedpix_ew, tedpix_date, tedpix_ew_date
-                ) VALUES (?, ?, ?, ?, 1, NULL, NULL, NULL, ?, ?, ?, ?)
-                """,
-                (
-                    day_iso,
-                    _now_iso(),
-                    path.name,
-                    _sha256_file(path),
-                    benchmark["tedpix"],
-                    benchmark["tedpix_ew"],
-                    benchmark["tedpix_date"],
-                    benchmark["tedpix_ew_date"],
-                ),
+            stocks_rial = sum(row.value_rial or 0 for row in holding_rows)
+            _insert_snapshot(
+                conn,
+                day_iso=day_iso,
+                source_file=path.name,
+                source_hash=_sha256_file(path),
+                backfilled=True,
+                cash_rial=None,
+                stocks_rial=stocks_rial,
+                total_rial=None,
+                benchmark=benchmark,
+                holding_rows=holding_rows,
             )
-            conn.executemany(
-                """
-                INSERT INTO holdings (
-                    snapshot_date, symbol, name, quantity, bonus_shares, rights,
-                    avg_buy_price_rial, last_price_rial, closing_price_rial,
-                    value_rial, pnl_rial, pnl_pct, weight
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                holding_rows,
-            )
-            conn.commit()
             imported.append(day_iso)
     return {"imported": imported, "skipped": skipped}
 
@@ -807,14 +841,16 @@ def backfill_from_reports(config: Settings) -> dict[str, list[str]]:
 def backup_ledger(config: Settings) -> Path:
     backup_dir = ensure_dir(config.resolve_path(BACKUP_DIR))
     target = backup_dir / f"ledger_{dt.date.today():%Y%m%d}.db"
+    temp_target = backup_dir / f"{target.name}.tmp"
     with _connect(config) as source:
-        if target.exists():
-            target.unlink()
-        destination = sqlite3.connect(target)
+        if temp_target.exists():
+            temp_target.unlink()
+        destination = sqlite3.connect(temp_target)
         try:
             source.backup(destination)
         finally:
             destination.close()
+    os.replace(temp_target, target)
     backups = sorted(backup_dir.glob("ledger_*.db"))
     for old in backups[:-BACKUP_KEEP]:
         old.unlink()
@@ -878,20 +914,16 @@ def ledger_history(config: Settings) -> dict[str, Any]:
     }
 
 
-def _format_toman_or_dash(value: float | None) -> str:
-    return "-" if value is None else format_toman(value)
-
-
 def format_history_text(config: Settings, payload: dict[str, Any]) -> str:
     lines: list[str] = []
-    lines.append("Snapshots:")
+    lines.append("Holdings snapshots:")
     if not payload["snapshots"]:
         lines.append("  (none)")
     for snap in payload["snapshots"]:
         marker = " [backfilled]" if snap.get("backfilled") else ""
         lines.append(
-            f"  {snap['date']} total={_format_toman_or_dash(snap.get('total_toman'))} toman "
-            f"cash={_format_toman_or_dash(snap.get('cash_toman'))} toman{marker}"
+            f"  {snap['date']} equity={format_toman(snap.get('total_toman'))} toman "
+            f"cash={format_toman(snap.get('cash_toman'))} toman{marker}"
         )
     perf = payload["performance"]
     if perf.get("twr") is None:
@@ -917,8 +949,8 @@ def format_history_text(config: Settings, payload: dict[str, Any]) -> str:
     for trade in payload["trades"]:
         lines.append(
             f"  {trade['trade_date']} {trade['side']} {trade['symbol']} qty={trade['quantity']:g} "
-            f"price={_format_toman_or_dash(trade['price_toman'])} toman "
-            f"fees={_format_toman_or_dash(trade['fees_toman'])} toman reason={trade['reason'] or '-'}"
+            f"price={format_toman(trade['price_toman'])} toman "
+            f"fees={format_toman(trade['fees_toman'])} toman reason={trade['reason'] or '-'}"
         )
     lines.append("Trade outcomes:")
     if not payload["trade_outcomes"]:
@@ -926,7 +958,7 @@ def format_history_text(config: Settings, payload: dict[str, Any]) -> str:
     for outcome in payload["trade_outcomes"]:
         lines.append(
             f"  {outcome['status']} {outcome['symbol']} qty={outcome['quantity']:g} "
-            f"pnl={_format_toman_or_dash(outcome.get('pnl_toman'))} toman "
+            f"pnl={format_toman(outcome.get('pnl_toman'))} toman "
             f"return={format_pct(outcome.get('return_pct'))} "
             f"days={outcome.get('holding_days') if outcome.get('holding_days') is not None else '-'} "
             f"benchmark={format_pct(outcome.get('benchmark_return'))}"

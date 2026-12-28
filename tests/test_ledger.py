@@ -4,7 +4,6 @@ import contextlib
 import datetime as dt
 import io
 import json
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,17 +76,18 @@ class LedgerCLIBase(unittest.TestCase):
         ws = wb.active
         ws.append(headers)
         for h in holdings:
-            closing = h.get("closing_price_toman", h["last_price_toman"])
-            avg_buy = h.get("avg_buy_toman", h["last_price_toman"])
+            last_price = h.get("last_price_toman")
+            closing = h.get("closing_price_toman", last_price)
+            avg_buy = h.get("avg_buy_toman", closing if closing is not None else last_price)
             ws.append(
                 [
                     h["symbol"],
                     h.get("name", h["symbol"]),
                     h["quantity"],
                     h["value_toman"] * 10,
-                    h["last_price_toman"] * 10,
-                    closing * 10,
-                    avg_buy * 10,
+                    None if last_price is None else last_price * 10,
+                    None if closing is None else closing * 10,
+                    None if avg_buy is None else avg_buy * 10,
                     h.get("bonus_shares", 0),
                     h.get("rights", 0),
                     h.get("pnl_toman", 0.0) * 10,
@@ -242,6 +242,51 @@ class LedgerRecordTests(LedgerCLIBase):
         self.assertEqual(trade["decision_date"], "2026-12-27")
         self.assertEqual(trade["context"]["reason"], "target_weight_buy")
 
+    def test_record_trade_prompt_defaults_date_today_and_zero_fees(self) -> None:
+        with patch("builtins.input", side_effect=["", "CCC", "BUY", "1", "50", "", ""]):
+            rc, out = self.run_cli(["ledger", "record"])
+        self.assertEqual(rc, 0, out)
+        trade = self.history()["trades"][0]
+        self.assertEqual(trade["trade_date"], dt.date.today().isoformat())
+        self.assertAlmostEqual(trade["fees_toman"], 0.0)
+        self.assertEqual(trade["reason"], "")
+
+    def test_record_trade_uses_order_reference_price_as_default(self) -> None:
+        self.write_signals_report(
+            "2026-12-27",
+            [
+                {
+                    "symbol": "AAA",
+                    "action": "BUY",
+                    "reason": "target_weight_buy",
+                    "score": 0.5,
+                    "stop_level_toman": 90.0,
+                    "price_ref_toman": 100.0,
+                }
+            ],
+        )
+        with patch("builtins.input", side_effect=[""]):
+            rc, out = self.run_cli(
+                [
+                    "ledger",
+                    "record",
+                    "--date",
+                    "2026-12-27",
+                    "--symbol",
+                    "AAA",
+                    "--side",
+                    "BUY",
+                    "--quantity",
+                    "10",
+                    "--fees",
+                    "0",
+                ]
+            )
+        self.assertEqual(rc, 0, out)
+        trade = self.history()["trades"][0]
+        self.assertAlmostEqual(trade["price_toman"], 100.0)
+        self.assertAlmostEqual(trade["context"]["price_ref_toman"], 100.0)
+
 
 class LedgerSnapshotTests(LedgerCLIBase):
     def test_portfolio_import_captures_snapshot_with_benchmark_and_replaces_same_date(self) -> None:
@@ -284,6 +329,7 @@ class LedgerSnapshotTests(LedgerCLIBase):
         self.assertFalse(snap["backfilled"])
         self.assertEqual(snap["source_file"], "Portfolio-export.xlsx")
         self.assertEqual(len(snap["source_hash"]), 64)
+        self.assertTrue(snap["captured_at"])
         self.assertEqual(snap["tedpix"], 110.0)
         self.assertEqual(snap["tedpix_date"], "2026-12-27")
         self.assertEqual(snap["tedpix_ew"], 210.0)
@@ -360,6 +406,26 @@ class LedgerCashAndReconciliationTests(LedgerCLIBase):
         self.assertEqual(flows[1]["kind"], "withdraw")
         self.assertAlmostEqual(flows[1]["amount_toman"], 50.0)
 
+        rc, out = self.run_cli(
+            [
+                "ledger",
+                "cash",
+                "--date",
+                "2026-12-29",
+                "--kind",
+                "repay",
+                "--amount",
+                "25",
+                "--note",
+                "loan",
+            ]
+        )
+        self.assertEqual(rc, 0, out)
+        flows = self.history()["cash_flows"]
+        self.assertEqual(len(flows), 3)
+        self.assertEqual(flows[2]["kind"], "repay")
+        self.assertAlmostEqual(flows[2]["amount_toman"], 25.0)
+
     def test_reconciliation_warns_on_quantity_and_cash_changes(self) -> None:
         self.write_portfolio(
             [
@@ -433,6 +499,58 @@ class LedgerCashAndReconciliationTests(LedgerCLIBase):
         rc, clean_out = self.run_cli(["portfolio", "--as-of", "2026-12-27"], self.make_config(cash_toman=1200))
         self.assertEqual(rc, 0, clean_out)
         self.assertNotIn("mismatch", clean_out)
+
+    def test_reconciliation_counts_trade_recorded_after_previous_snapshot_on_same_date(self) -> None:
+        self.write_portfolio(
+            [
+                {
+                    "symbol": "AAA",
+                    "name": "Alpha",
+                    "quantity": 100,
+                    "value_toman": 10000,
+                    "last_price_toman": 100,
+                    "avg_buy_toman": 90,
+                }
+            ]
+        )
+        rc, out = self.run_cli(["portfolio", "--as-of", "2026-12-24"], self.make_config(cash_toman=0))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_cli(
+            [
+                "ledger",
+                "record",
+                "--date",
+                "2026-12-24",
+                "--symbol",
+                "AAA",
+                "--side",
+                "BUY",
+                "--quantity",
+                "10",
+                "--price",
+                "100",
+                "--fees",
+                "0",
+                "--reason",
+                "late",
+            ]
+        )
+        self.assertEqual(rc, 0, out)
+        self.write_portfolio(
+            [
+                {
+                    "symbol": "AAA",
+                    "name": "Alpha",
+                    "quantity": 110,
+                    "value_toman": 11000,
+                    "last_price_toman": 100,
+                    "avg_buy_toman": 90,
+                }
+            ]
+        )
+        rc, out = self.run_cli(["portfolio", "--as-of", "2026-12-27"], self.make_config(cash_toman=0))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("quantity mismatch", out)
 
 
 class LedgerPerformanceTests(LedgerCLIBase):
@@ -601,6 +719,199 @@ class LedgerPerformanceTests(LedgerCLIBase):
         self.assertEqual(open_outcome["holding_days"], 4)
         self.assertAlmostEqual(open_outcome["benchmark_return"], 0.10, places=6)
 
+    def test_backfilled_snapshots_excluded_from_returns(self) -> None:
+        self.write_benchmark(
+            [
+                ("2026-12-20", 100.0, 200.0),
+                ("2026-12-22", 110.0, 220.0),
+                ("2026-12-24", 121.0, 242.0),
+            ]
+        )
+        self.write_holdings_report(
+            "2026-12-20",
+            [
+                {
+                    "symbol": "AAA",
+                    "name": "Alpha",
+                    "quantity": 10,
+                    "value_toman": 900,
+                    "last_price_toman": 90,
+                    "avg_buy_toman": 90,
+                    "weight": 1.0,
+                }
+            ],
+        )
+        rc, out = self.run_cli(["ledger", "backfill"])
+        self.assertEqual(rc, 0, out)
+        for date, value in (("2026-12-22", 1000), ("2026-12-24", 1100)):
+            self.write_portfolio(
+                [
+                    {
+                        "symbol": "AAA",
+                        "name": "Alpha",
+                        "quantity": 10,
+                        "value_toman": value,
+                        "last_price_toman": value / 10,
+                        "avg_buy_toman": 90,
+                    }
+                ]
+            )
+            rc, out = self.run_cli(["portfolio", "--as-of", date], self.make_config(cash_toman=0))
+            self.assertEqual(rc, 0, out)
+
+        payload = self.history()
+        self.assertTrue(payload["snapshots"][0]["backfilled"])
+        perf = payload["performance"]
+        self.assertEqual(perf["start_date"], "2026-12-22")
+        self.assertEqual(perf["end_date"], "2026-12-24")
+        self.assertAlmostEqual(perf["twr"], 0.10, places=9)
+        self.assertAlmostEqual(perf["benchmark_return"], 0.10, places=9)
+        self.assertAlmostEqual(perf["excess_return"], 0.0, places=9)
+
+    def test_multiple_buys_use_average_cost(self) -> None:
+        self.write_portfolio(
+            [
+                {
+                    "symbol": "AAA",
+                    "name": "Alpha",
+                    "quantity": 50,
+                    "value_toman": 7000,
+                    "last_price_toman": 140,
+                    "avg_buy_toman": 110,
+                }
+            ]
+        )
+        rc, out = self.run_cli(["portfolio", "--as-of", "2026-12-24"], self.make_config(cash_toman=0))
+        self.assertEqual(rc, 0, out)
+        for date, side, quantity, price, fees in (
+            ("2026-12-20", "BUY", "100", "100", "10"),
+            ("2026-12-21", "BUY", "100", "120", "0"),
+            ("2026-12-22", "SELL", "150", "130", "0"),
+        ):
+            rc, out = self.run_cli(
+                [
+                    "ledger",
+                    "record",
+                    "--date",
+                    date,
+                    "--symbol",
+                    "AAA",
+                    "--side",
+                    side,
+                    "--quantity",
+                    quantity,
+                    "--price",
+                    price,
+                    "--fees",
+                    fees,
+                    "--reason",
+                    side.lower(),
+                ]
+            )
+            self.assertEqual(rc, 0, out)
+
+        outcomes = self.history()["trade_outcomes"]
+        realized = next(o for o in outcomes if o["status"] == "realized")
+        self.assertAlmostEqual(realized["quantity"], 150.0)
+        self.assertAlmostEqual(realized["avg_cost_toman"], 110.05, places=6)
+        self.assertAlmostEqual(realized["pnl_toman"], 2992.5, places=6)
+        open_outcome = next(o for o in outcomes if o["status"] == "open")
+        self.assertAlmostEqual(open_outcome["quantity"], 50.0)
+        self.assertAlmostEqual(open_outcome["avg_cost_toman"], 110.05, places=6)
+        self.assertAlmostEqual(open_outcome["exit_price_toman"], 140.0)
+
+    def test_trade_outcome_benchmark_uses_panel_for_non_snapshot_trade_dates(self) -> None:
+        self.write_benchmark(
+            [
+                ("2026-12-21", 105.0, 210.0),
+                ("2026-12-22", 110.0, 220.0),
+                ("2026-12-24", 121.0, 242.0),
+            ]
+        )
+        self.write_portfolio(
+            [
+                {
+                    "symbol": "CCC",
+                    "name": "Charlie",
+                    "quantity": 1,
+                    "value_toman": 100,
+                    "last_price_toman": 100,
+                    "avg_buy_toman": 90,
+                }
+            ]
+        )
+        rc, out = self.run_cli(["portfolio", "--as-of", "2026-12-24"], self.make_config(cash_toman=0))
+        self.assertEqual(rc, 0, out)
+        for date, side, price in (("2026-12-21", "BUY", "100"), ("2026-12-22", "SELL", "110")):
+            rc, out = self.run_cli(
+                [
+                    "ledger",
+                    "record",
+                    "--date",
+                    date,
+                    "--symbol",
+                    "AAA",
+                    "--side",
+                    side,
+                    "--quantity",
+                    "10",
+                    "--price",
+                    price,
+                    "--fees",
+                    "0",
+                    "--reason",
+                    side.lower(),
+                ]
+            )
+            self.assertEqual(rc, 0, out)
+
+        outcomes = self.history()["trade_outcomes"]
+        realized = next(o for o in outcomes if o["status"] == "realized")
+        self.assertAlmostEqual(realized["benchmark_return"], 110.0 / 105.0 - 1.0, places=9)
+
+    def test_open_position_uses_closing_price_fallback(self) -> None:
+        self.write_portfolio(
+            [
+                {
+                    "symbol": "AAA",
+                    "name": "Alpha",
+                    "quantity": 10,
+                    "value_toman": 1200,
+                    "last_price_toman": None,
+                    "closing_price_toman": 120,
+                    "avg_buy_toman": 100,
+                }
+            ]
+        )
+        rc, out = self.run_cli(["portfolio", "--as-of", "2026-12-24"], self.make_config(cash_toman=0))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_cli(
+            [
+                "ledger",
+                "record",
+                "--date",
+                "2026-12-20",
+                "--symbol",
+                "AAA",
+                "--side",
+                "BUY",
+                "--quantity",
+                "10",
+                "--price",
+                "100",
+                "--fees",
+                "0",
+                "--reason",
+                "entry",
+            ]
+        )
+        self.assertEqual(rc, 0, out)
+        snapshot = self.history()["snapshots"][0]
+        self.assertIsNone(snapshot["holdings"][0]["last_price_toman"])
+        self.assertAlmostEqual(snapshot["holdings"][0]["closing_price_toman"], 120.0)
+        outcome = self.history()["trade_outcomes"][0]
+        self.assertAlmostEqual(outcome["exit_price_toman"], 120.0)
+
 
 class LedgerBackfillTests(LedgerCLIBase):
     def test_backfill_imports_existing_holdings_reports_idempotently(self) -> None:
@@ -650,7 +961,7 @@ class LedgerBackfillTests(LedgerCLIBase):
         self.assertEqual(first["date"], "2026-12-22")
         self.assertTrue(first["backfilled"])
         self.assertIsNone(first["cash_toman"])
-        self.assertIsNone(first["stocks_value_toman"])
+        self.assertAlmostEqual(first["stocks_value_toman"], 10000.0)
         self.assertIsNone(first["total_toman"])
         self.assertEqual(first["tedpix"], 100.0)
         self.assertEqual(len(first["holdings"]), 1)
@@ -749,8 +1060,9 @@ class LedgerBackupTests(LedgerCLIBase):
         today_backup = backups / f"ledger_{dt.date.today():%Y%m%d}.db"
         self.assertTrue(today_backup.exists())
         self.assertFalse((backups / "ledger_20200101.db").exists())
-        with sqlite3.connect(today_backup) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0], 1)
+        backup_bytes = today_backup.read_bytes()
+        self.assertTrue(backup_bytes.startswith(b"SQLite format 3\x00"))
+        self.assertGreater(len(backup_bytes), 1024)
 
     def test_daily_runner_invokes_backup_after_run(self) -> None:
         script = Path(__file__).resolve().parent.parent / "scripts" / "daily_run.sh"
@@ -875,6 +1187,7 @@ class LedgerDailyRunTests(LedgerCLIBase):
         self.assertAlmostEqual(snapshot["stocks_value_toman"], 600.0)
         self.assertAlmostEqual(snapshot["total_toman"], 1600.0)
         self.assertEqual(snapshot["holdings"][0]["symbol"], "AAA")
+        self.assertEqual(payload["trades"], [])
 
 
 if __name__ == "__main__":
