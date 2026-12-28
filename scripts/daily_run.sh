@@ -8,4 +8,5 @@ cd "$PROJECT_DIR"
 mkdir -p logs
 source "$PROJECT_DIR/.venv/bin/activate"
 
-exec python -m trade_system run "$@"
+python -m trade_system run "$@"
+python -m trade_system ledger backup

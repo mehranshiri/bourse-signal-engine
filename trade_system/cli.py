@@ -20,6 +20,16 @@ from .data_store import (
     save_panels,
 )
 from .factors import compute_raw_factors
+from .ledger import (
+    backfill_from_reports,
+    backup_ledger,
+    capture_snapshot,
+    find_order_context,
+    format_history_text,
+    ledger_history,
+    record_cash_flow,
+    record_trade,
+)
 from .portfolio import load_portfolio, save_portfolio_snapshot
 from .provider import MarketDataError, MarketDataProvider, create_provider
 from .report import _json_default, save_reports
@@ -78,6 +88,130 @@ def cmd_portfolio(config: Settings, args: argparse.Namespace) -> int:
             f"weight={row['weight_total']*100:5.1f}% avg_buy={format_toman(row['avg_buy_price_toman'])}"
         )
     print(f"Saved normalized snapshot: {out}")
+    snapshot_date = dt.date.fromisoformat(args.as_of) if getattr(args, "as_of", None) else dt.date.today()
+    warnings = capture_snapshot(
+        config,
+        snapshot,
+        snapshot_date,
+        source_path=config.resolve_path(config.capital.portfolio_file),
+    )
+    print(f"Ledger snapshot: {snapshot_date.isoformat()}")
+    for warning in warnings:
+        print(f"WARNING: {warning}")
+    return 0
+
+
+def _prompt_text(label: str, default: str | None = None) -> str:
+    suffix = f" [{default}]" if default not in (None, "") else ""
+    raw = input(f"{label}{suffix}: ").strip()
+    if raw:
+        return raw
+    return default if default is not None else ""
+
+
+def _prompt_float(label: str, default: float | None = None) -> float:
+    while True:
+        default_text = f"{default:g}" if default is not None else None
+        raw = _prompt_text(label, default_text)
+        if raw == "":
+            if default is not None:
+                return float(default)
+            continue
+        try:
+            return float(raw)
+        except ValueError:
+            print(f"Invalid number: {raw}")
+
+
+def cmd_ledger_record(config: Settings, args: argparse.Namespace) -> int:
+    today = dt.date.today()
+    date_value = args.date if args.date is not None else _prompt_text("Trade date (YYYY-MM-DD)", today.isoformat())
+    if not date_value:
+        date_value = today.isoformat()
+    trade_date = dt.date.fromisoformat(date_value)
+    symbol = args.symbol if args.symbol is not None else _prompt_text("Symbol")
+    if not symbol:
+        raise ValueError("Symbol is required")
+    side_value = args.side if args.side is not None else _prompt_text("Side (BUY/SELL)")
+    side_value = str(side_value).strip().upper()
+    if side_value not in {"BUY", "SELL"}:
+        raise ValueError(f"Invalid side: {side_value}")
+    context = find_order_context(config, trade_date, symbol, side_value)
+    quantity = args.quantity if args.quantity is not None else _prompt_float("Quantity")
+    auto_price = context.get("price_ref_toman") if context else None
+    price_default = float(auto_price) if auto_price is not None else None
+    price = args.price if args.price is not None else _prompt_float("Execution price (Toman)", price_default)
+    fees = args.fees if args.fees is not None else _prompt_float("Fees (Toman)", 0.0)
+    if args.reason is not None:
+        reason = args.reason
+    elif context and context.get("reason") is not None:
+        reason = str(context["reason"])
+    else:
+        reason = _prompt_text("Reason", "")
+    score = context.get("score") if context else None
+    stop_level = context.get("stop_level_toman") if context else None
+    trade = record_trade(
+        config,
+        trade_date=trade_date,
+        symbol=symbol,
+        side=side_value,
+        quantity=quantity,
+        price_toman=price,
+        fees_toman=fees,
+        reason=reason,
+        decision_date=trade_date if context else None,
+        score=float(score) if score is not None else None,
+        stop_level_toman=float(stop_level) if stop_level is not None else None,
+        context_json=json.dumps(context, ensure_ascii=False) if context else None,
+        note=args.note,
+    )
+    print(
+        f"Recorded {trade['side']} {trade['symbol']} qty={trade['quantity']:g} "
+        f"price={format_toman(trade['price_toman'])} toman on {trade['trade_date']}"
+    )
+    return 0
+
+
+def cmd_ledger_cash(config: Settings, args: argparse.Namespace) -> int:
+    today = dt.date.today()
+    date_value = args.date if args.date is not None else _prompt_text("Date (YYYY-MM-DD)", today.isoformat())
+    if not date_value:
+        date_value = today.isoformat()
+    flow_date = dt.date.fromisoformat(date_value)
+    kind_value = args.kind if args.kind is not None else _prompt_text("Kind (deposit/withdraw/repay)")
+    kind = str(kind_value).strip().lower()
+    if kind not in {"deposit", "withdraw", "repay"}:
+        raise ValueError(f"Invalid cash flow kind: {kind}")
+    amount = args.amount if args.amount is not None else _prompt_float("Amount (Toman)")
+    note = args.note if args.note is not None else _prompt_text("Note", "")
+    flow = record_cash_flow(config, date=flow_date, kind=kind, amount_toman=amount, note=note)
+    print(
+        f"Recorded {flow['kind']} of {format_toman(flow['amount_toman'])} toman on {flow['date']}"
+    )
+    return 0
+
+
+def cmd_ledger_backfill(config: Settings, args: argparse.Namespace) -> int:
+    result = backfill_from_reports(config)
+    imported = ", ".join(result["imported"]) or "none"
+    print(f"Backfilled snapshots: {imported}")
+    if result["skipped"]:
+        print(f"Skipped existing snapshots: {', '.join(result['skipped'])}")
+    return 0
+
+
+def cmd_ledger_backup(config: Settings, args: argparse.Namespace) -> int:
+    path = backup_ledger(config)
+    print(f"Ledger backup: {path}")
+    return 0
+
+
+def cmd_ledger_history(config: Settings, args: argparse.Namespace) -> int:
+    payload = ledger_history(config)
+    if getattr(args, "json_output", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(format_history_text(config, payload))
     return 0
 
 
@@ -292,7 +426,21 @@ def cmd_run(config: Settings, args: argparse.Namespace) -> int:
         args.persist_state = True
     if not hasattr(args, "as_of"):
         args.as_of = None
-    return cmd_signals(config, args)
+    rc = cmd_signals(config, args)
+    if rc != 0:
+        return rc
+    snapshot_date = dt.date.fromisoformat(args.as_of) if getattr(args, "as_of", None) else dt.date.today()
+    snapshot = load_portfolio(config)
+    warnings = capture_snapshot(
+        config,
+        snapshot,
+        snapshot_date,
+        source_path=config.resolve_path(config.capital.portfolio_file),
+    )
+    print(f"Ledger snapshot: {snapshot_date.isoformat()}")
+    for warning in warnings:
+        print(f"WARNING: {warning}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -304,6 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("portfolio", help="Parse Mofid portfolio export")
+    p.add_argument("--as-of", default=None, help="Snapshot date (YYYY-MM-DD)")
     p.set_defaults(func=cmd_portfolio)
 
     p = sub.add_parser("fetch", help="Fetch snapshot, universe and daily candles from the configured provider")
@@ -325,15 +474,46 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-fetch", action="store_true")
     p.add_argument("--as-of", default=None)
     p.set_defaults(func=cmd_run)
+
+    p_ledger = sub.add_parser("ledger", help="Record executed trades, Holdings snapshots and history")
+    ledger_sub = p_ledger.add_subparsers(dest="ledger_command", required=True)
+
+    p_rec = ledger_sub.add_parser("record", help="Record an executed trade")
+    p_rec.add_argument("--date", default=None, help="Trade date (YYYY-MM-DD)")
+    p_rec.add_argument("--symbol", default=None)
+    p_rec.add_argument("--side", default=None, help="BUY or SELL")
+    p_rec.add_argument("--quantity", type=float, default=None)
+    p_rec.add_argument("--price", type=float, default=None, help="Execution price in Toman")
+    p_rec.add_argument("--fees", type=float, default=None, help="Fees in Toman")
+    p_rec.add_argument("--reason", default=None)
+    p_rec.add_argument("--note", default=None)
+    p_rec.set_defaults(func=cmd_ledger_record)
+
+    p_cash = ledger_sub.add_parser("cash", help="Record a deposit, withdrawal or repayment")
+    p_cash.add_argument("--date", default=None, help="Flow date (YYYY-MM-DD)")
+    p_cash.add_argument("--kind", default=None, help="deposit, withdraw or repay")
+    p_cash.add_argument("--amount", type=float, default=None, help="Amount in Toman")
+    p_cash.add_argument("--note", default=None)
+    p_cash.set_defaults(func=cmd_ledger_cash)
+
+    p_backfill = ledger_sub.add_parser("backfill", help="Import existing dated Holdings reports")
+    p_backfill.set_defaults(func=cmd_ledger_backfill)
+
+    p_backup = ledger_sub.add_parser("backup", help="Write a dated local ledger backup and keep the last 30")
+    p_backup.set_defaults(func=cmd_ledger_backup)
+
+    p_hist = ledger_sub.add_parser("history", help="Show ledger snapshots, performance and trade outcomes")
+    p_hist.add_argument("--json", action="store_true", dest="json_output")
+    p_hist.set_defaults(func=cmd_ledger_history)
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, config: Settings | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = load_config(args.config)
+    settings = config if config is not None else load_config(args.config)
     try:
-        return int(args.func(config, args))
+        return int(args.func(settings, args))
     except MarketDataError as exc:
         print(f"Data provider error: {exc}", file=sys.stderr)
         return 2
